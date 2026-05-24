@@ -1,0 +1,5 @@
+.pio/
+.vscode/
+.claude/
+.DS_Store
+src/wifi_credentials.h
