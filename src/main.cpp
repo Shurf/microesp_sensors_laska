@@ -10,7 +10,14 @@
 #include "sensors/BsecSensor.h"
 #include "sensors/Ze15Sensor.h"
 
+// USE_EPAPER_DISPLAY is set in platformio.ini's build_flags so every
+// translation unit sees it. Don't add a local #define here.
+
+#ifdef USE_EPAPER_DISPLAY
+#include "displays/EPaper29Display.h"
+#else
 #include "displays/Gc9a01Display.h"
+#endif
 
 #include "reporting/SerialReporter.h"
 #include "reporting/NetworkReporter.h"
@@ -22,6 +29,16 @@ static ScdSensor        scd  (Wire, SCD41_TEMP_OFFSET_C);
 static BsecSensor       bsec (Wire, BME688_ADDR);
 static Ze15Sensor       ze15 (ZE15_UART_NUM, PIN_ZE15_RX, PIN_ZE15_TX);
 
+#ifdef USE_EPAPER_DISPLAY
+static EPaper29Display  display({
+    /*.cs=*/  PIN_DISP_CS,
+    /*.dc=*/  PIN_DISP_DC,
+    /*.rst=*/ PIN_DISP_RST,
+    /*.mosi=*/PIN_DISP_MOSI,
+    /*.sck=*/ PIN_DISP_SCK,
+    /*.busy=*/PIN_DISP_BUSY,
+}, DISP_ROTATION);
+#else
 static Gc9a01Display    display({
     /*.cs=*/  PIN_DISP_CS,
     /*.dc=*/  PIN_DISP_DC,
@@ -29,6 +46,7 @@ static Gc9a01Display    display({
     /*.mosi=*/PIN_DISP_MOSI,
     /*.sck=*/ PIN_DISP_SCK,
 }, DISP_ROTATION);
+#endif
 
 static SerialReporter   serialReporter;
 static NetworkReporter  network(WIFI_SSID, WIFI_PASSWORD, INGEST_URL);
