@@ -55,9 +55,12 @@ static constexpr uint8_t BME688_ADDR = BME68X_I2C_ADDR_HIGH;
 
 // Winsen ZE15-CO — top-right cluster (uses the DevKit's VIN pin for the
 // 5 V heater, no jumpers needed). Sensor TX → board GPIO 13 (RX), sensor
-// RX ← board GPIO 12 (TX). arduino-esp32 routes UART2 hardware to these
-// pins via the GPIO matrix — no functional impact beyond a nanosecond of
-// added latency.
+// RX ← board GPIO 12 (TX). WARNING: GPIO 12 is the flash-voltage strapping
+// pin (MTDI). If the ZE15's RX input has a pull-up (some batches do), it
+// will hold GPIO 12 high at boot and the ESP32 will configure flash SPI at
+// 1.8 V, boot-looping with `boot_comm: mismatch chip ID`. If that happens,
+// move this to GPIO 14 (an adjacent row on the DevKit header) or add a
+// 10 kΩ pull-down from GPIO 12 to GND.
 static constexpr int PIN_ZE15_RX = 13;
 static constexpr int PIN_ZE15_TX = 12;
 
@@ -75,6 +78,7 @@ static constexpr unsigned long PRINT_INTERVAL_MS = 15000;
 SensirionI2cScd4x scd4x;
 Bsec2 envSensor;
 bool bsecOk = false;
+bool scd41Ok = false;
 
 static Adafruit_GC9A01A* display = nullptr;
 static bool              displayOk = false;
@@ -566,6 +570,16 @@ static void initScd41() {
     delay(30);  // SCD41 power-up time
     scanI2C();
 
+    // Probe: is anything at the SCD41 address? If not, skip all the
+    // configuration commands so we don't spam I2C errors every 1 s from
+    // the polling loop. Rest of the system (BME688, ZE15, display, WiFi)
+    // still comes up normally.
+    Wire.beginTransmission(SCD41_I2C_ADDR_62);
+    if (Wire.endTransmission() != 0) {
+        Serial.println("SCD41 not detected on μSUP bus; skipping init.");
+        return;
+    }
+
     scd4x.begin(Wire, SCD41_I2C_ADDR_62);
 
     // Make sure we start from a known state.
@@ -596,6 +610,7 @@ static void initScd41() {
         printErr("startPeriodicMeasurement", err);
     } else {
         Serial.println("SCD41 periodic measurement started (new sample every 5 s).");
+        scd41Ok = true;
     }
 }
 
@@ -726,6 +741,8 @@ void loop() {
     // Ask the ZE15-CO for a concentration sample on each 1 s tick. The
     // response (FF 86 …) is drained from the UART by pollZe15() above.
     queryZe15();
+
+    if (!scd41Ok) return;  // no SCD41 → skip polling to keep the log clean
 
     bool ready = false;
     int16_t err = scd4x.getDataReadyStatus(ready);
