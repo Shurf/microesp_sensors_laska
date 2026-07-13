@@ -27,7 +27,9 @@ static SensorReadings   readings;
 
 static ScdSensor        scd  (Wire, SCD41_TEMP_OFFSET_C);
 static BsecSensor       bsec (Wire, BME688_ADDR);
+#if ZE15_ENABLED
 static Ze15Sensor       ze15 (ZE15_UART_NUM, PIN_ZE15_RX, PIN_ZE15_TX);
+#endif
 
 #ifdef USE_EPAPER_DISPLAY
 static EPaper29Display  display({
@@ -51,6 +53,17 @@ static Gc9a01Display    display({
 static SerialReporter   serialReporter;
 static NetworkReporter  network(WIFI_SSID, WIFI_PASSWORD, INGEST_URL);
 
+// ---- Power up the switched peripheral rail, where the board has one. ----
+// On the LaskaKit C3-LPKit the μŠup connector hangs off a second LDO that
+// comes up disabled, so this has to happen before anything touches I2C.
+static void enablePeripheralPower() {
+    if (PIN_USUP_EN < 0) return;
+    Serial.printf("Enabling peripheral rail (GPIO %d HIGH)...\n", PIN_USUP_EN);
+    pinMode(PIN_USUP_EN, OUTPUT);
+    digitalWrite(PIN_USUP_EN, HIGH);
+    delay(100);  // let the LDO settle before the sensors are addressed
+}
+
 // ---- Scan the μSUP bus so we can see what enumerated on boot. ----
 static void scanI2C() {
     Serial.printf("Scanning I2C on SDA=%d SCL=%d...\n", PIN_SDA, PIN_SCL);
@@ -69,6 +82,8 @@ void setup() {
     Serial.begin(115200);
     delay(1000);
 
+    enablePeripheralPower();
+
     display.begin();
     display.showBoot("Booting...");
 
@@ -81,13 +96,17 @@ void setup() {
 
     scd.begin();
     bsec.begin();
+#if ZE15_ENABLED
     ze15.begin();
+#endif
 }
 
 void loop() {
     // Sensors handle their own internal timing inside tick().
     bsec.tick(readings);
+#if ZE15_ENABLED
     ze15.tick(readings);
+#endif
     scd.tick(readings);
 
     // Periodic outputs.

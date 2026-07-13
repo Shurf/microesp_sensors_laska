@@ -7,10 +7,19 @@
 #include <math.h>
 
 #include <GxEPD2_BW.h>
-#include <epd/GxEPD2_290_T94.h>   // SSD1680, 296×128 — most common variant
-                                  // on generic Chinese 2.9" e-paper modules.
-                                  // If your panel uses a different driver IC,
-                                  // swap this include and the type in Impl.
+
+// SSD1680, 296×128. This is the confirmed-good driver for our panel — it
+// renders correctly on the WROOM board, so treat a blank screen elsewhere as
+// a wiring/pin fault, NOT as a reason to go guessing at other panel classes.
+// Overridable only for the case where a future panel really is different:
+//   build_flags = -D EPD_PANEL=GxEPD2_290_BS
+#ifndef EPD_PANEL
+#define EPD_PANEL GxEPD2_290_T94
+#endif
+
+#define EPD_STRINGIFY(x) #x
+#define EPD_HEADER(x) EPD_STRINGIFY(epd/x.h)
+#include EPD_HEADER(EPD_PANEL)
 
 #include "../reporting/Categories.h"
 
@@ -18,13 +27,16 @@
 static constexpr uint16_t EPD_BLACK = 0x0000;
 static constexpr uint16_t EPD_WHITE = 0xFFFF;
 
+// The selected panel, and the page-buffered display wrapping it (full
+// framebuffer = 4736 B).
+using EpdPanel   = EPD_PANEL;
+using EpdDisplay = GxEPD2_BW<EpdPanel, EpdPanel::HEIGHT>;
+
 struct EPaper29Display::Impl {
-    // Buffered display for full page-based drawing. Template args are the
-    // driver class and the page-buffer height (full framebuffer = 4736 B).
-    GxEPD2_BW<GxEPD2_290_T94, GxEPD2_290_T94::HEIGHT> display;
+    EpdDisplay display;
 
     Impl(int cs, int dc, int rst, int busy)
-        : display(GxEPD2_290_T94(cs, dc, rst, busy)) {}
+        : display(EpdPanel(cs, dc, rst, busy)) {}
 };
 
 EPaper29Display::EPaper29Display(const Pins& pins, uint8_t rotation)
@@ -34,21 +46,97 @@ EPaper29Display::~EPaper29Display() {
     delete impl_;
 }
 
+#ifdef EPD_PIN_WIGGLE_TEST
+// Build with -D EPD_PIN_WIGGLE_TEST to prove the wiring physically. Each
+// display line is held HIGH for 2 s, then LOW for 2 s, one at a time, forever.
+// Put a multimeter (or an LED to GND) on the *panel* end of the wire — not the
+// board pad — and confirm it follows. A line that never moves is either not
+// broken out on this header or not connected.
+//
+// This exists because a bad DC line is invisible in software: the panel resets,
+// twitches BUSY, reports a successful refresh, and shows nothing.
+static void wigglePins(const EPaper29Display::Pins& p) {
+    const struct { const char* name; int pin; } lines[] = {
+        {"CS",   p.cs},
+        {"DC",   p.dc},
+        {"RST",  p.rst},
+        {"MOSI", p.mosi},
+        {"SCK",  p.sck},
+    };
+    for (auto& l : lines) pinMode(l.pin, OUTPUT);
+    pinMode(p.busy, INPUT);
+
+    Serial.println("[EPD] PIN WIGGLE TEST — probe each wire at the panel end.");
+    for (;;) {
+        for (auto& l : lines) {
+            Serial.printf("[EPD] %s (GPIO %d) HIGH ... BUSY=%s\n",
+                          l.name, l.pin, digitalRead(p.busy) ? "H" : "L");
+            digitalWrite(l.pin, HIGH);
+            delay(2000);
+            Serial.printf("[EPD] %s (GPIO %d) LOW\n", l.name, l.pin);
+            digitalWrite(l.pin, LOW);
+            delay(2000);
+        }
+    }
+}
+#endif
+
 bool EPaper29Display::begin() {
+#ifdef EPD_PIN_WIGGLE_TEST
+    wigglePins(pins_);   // never returns
+#endif
+
     Serial.printf("[EPD] begin(): SPI.begin(sck=%d, mosi=%d)\n",
                   pins_.sck, pins_.mosi);
     SPI.begin(pins_.sck, /*miso*/ -1, pins_.mosi, /*ss*/ -1);
+
+    // GxEPD2 drives these pins before it calls pinMode() on them, which makes
+    // the ESP32 core log "IO n is not set as GPIO". Claim them up front so the
+    // log stays readable — the errors were harmless, but they hide real ones.
+    pinMode(pins_.cs,  OUTPUT);
+    pinMode(pins_.dc,  OUTPUT);
+    pinMode(pins_.rst, OUTPUT);
+    pinMode(pins_.busy, INPUT);
+
+    // Is anything actually on the other end of the BUSY wire? A powered panel
+    // drives BUSY hard enough to beat the ESP32's ~45 kΩ internal pulls, so its
+    // level won't follow them. A floating line — panel unpowered, or the wire
+    // not landing on a real pad — follows whichever pull we enable.
+    //
+    // This matters because a floating BUSY reads LOW, GxEPD2 reads LOW as
+    // "panel idle", and every refresh then returns instantly with no error and
+    // a blank screen. It is the failure that looks most like success.
+    pinMode(pins_.busy, INPUT_PULLUP);
+    delayMicroseconds(50);
+    bool pulledUp = digitalRead(pins_.busy);
+    pinMode(pins_.busy, INPUT_PULLDOWN);
+    delayMicroseconds(50);
+    bool pulledDown = digitalRead(pins_.busy);
+    pinMode(pins_.busy, INPUT);
+
+    if (pulledUp != pulledDown) {
+        Serial.printf("[EPD] *** BUSY (GPIO %d) is FLOATING — it follows the "
+                      "internal pulls (up=%d, down=%d). Nothing is driving it: "
+                      "check panel VCC/GND and the BUSY wire. ***\n",
+                      pins_.busy, pulledUp, pulledDown);
+    } else {
+        Serial.printf("[EPD] BUSY (GPIO %d) is driven %s by the panel — good.\n",
+                      pins_.busy, pulledUp ? "HIGH" : "LOW");
+    }
 
     Serial.printf("[EPD] constructing driver (cs=%d dc=%d rst=%d busy=%d)\n",
                   pins_.cs, pins_.dc, pins_.rst, pins_.busy);
     impl_ = new Impl(pins_.cs, pins_.dc, pins_.rst, pins_.busy);
 
     Serial.println("[EPD] calling display.init() ...");
-    impl_->display.init(0     /* diag baud (0 = don't touch Serial) */,
+    uint32_t t0 = millis();
+    impl_->display.init(115200 /* diag baud: let GxEPD2 log busy timeouts */,
                         true  /* initial full refresh */,
                         10    /* reset duration ms */,
                         false /* pull-down reset polarity */);
-    Serial.println("[EPD] display.init() returned");
+    Serial.printf("[EPD] display.init() returned after %lu ms, BUSY now %s\n",
+                  (unsigned long)(millis() - t0),
+                  digitalRead(pins_.busy) ? "HIGH" : "LOW");
 
     impl_->display.setRotation(rotation_);
 
@@ -60,6 +148,7 @@ bool EPaper29Display::begin() {
 void EPaper29Display::showBoot(const char* message) {
     if (!ok_) return;
     Serial.println("[EPD] showBoot(): starting full refresh");
+    uint32_t t0 = millis();
     auto& d = impl_->display;
     d.setFullWindow();
     d.firstPage();
@@ -72,7 +161,10 @@ void EPaper29Display::showBoot(const char* message) {
         d.setCursor((d.width() - w) / 2, (d.height() - h) / 2);
         d.print(message);
     } while (d.nextPage());
-    Serial.println("[EPD] showBoot(): full refresh complete");
+    // A real 2.9" full refresh takes ~2-3 s. Anything near-instant means the
+    // panel never asserted BUSY, i.e. it isn't seeing our commands.
+    Serial.printf("[EPD] showBoot(): full refresh complete in %lu ms\n",
+                  (unsigned long)(millis() - t0));
 }
 
 // Print `text` left-aligned at (x, y). Kept simple — layout constants are
